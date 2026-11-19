@@ -38,6 +38,17 @@ config BR2_m68k_68040
 	select BR2_m68k_m68k
 	select BR2_USE_MMU
 
+config BR2_m68k_68060
+	bool "68060"
+	select BR2_m68k_m68k
+	select BR2_USE_MMU
+	help
+	  The 68060 lacks some instructions of the 68040 in hardware
+	  (64-bit mul/div, movep, cas2, fint/fintrz and the FPU
+	  transcendentals, among others); the kernel emulates them, but
+	  a trap per instruction is slow.  Building for it lets gcc,
+	  libgcc and the C library avoid them.
+
 config BR2_m68k_cf5208
 	bool "5208"
 	select BR2_m68k_cf
@@ -49,6 +60,7 @@ config BR2_GCC_TARGET_CPU
 	default "68000"		if BR2_m68k_68000
 	default "68030"		if BR2_m68k_68030
 	default "68040"		if BR2_m68k_68040
+	default "68060"		if BR2_m68k_68060
 	default "5208"		if BR2_m68k_cf5208
 
 config BR2_READELF_ARCH_NAME
