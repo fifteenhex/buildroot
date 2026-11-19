@@ -1,0 +1,360 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel's intern <intern@thingy.jp>
+Date: Thu, 19 Nov 2026 12:45:12 +0900
+Subject: [PATCH] m68k: Address locally-binding symbols pc-relative in PIC code
+
+With -fPIC or -fPIE every symbol is loaded from the GOT through %a5,
+even a static variable, a string literal or a constant pool entry,
+and every function that touches one has to save %a5 and set it up:
+
+	move.l %a5,-(%sp)
+	lea (%pc, _GLOBAL_OFFSET_TABLE_@GOTPC), %a5
+	move.l sv@GOT(%a5),%a0
+	...
+	move.l (%sp)+,%a5
+
+A symbol that binds locally is at a fixed distance from the code, and
+the 68020 and later have a 32-bit (bd,PC) displacement, so its address
+is one instruction away and needs neither a load nor the GOT pointer:
+
+	lea (sv:l,%pc),%a0
+
+(or pea for an argument).  legitimize_pic_address now does that for
+SYMBOL_REF_LOCAL_P symbols (not TLS) and labels, through a new
+pcrel_local pattern that wraps the symbol in UNSPEC_PCREL_LOCAL so that
+nothing treats it as a symbol again.  lea only loads an address
+register; reload copies the result when a data register is wanted.
+(A data-register alternative with a scratch made the insn a PARALLEL,
+which gcse no longer hoists, and the timedemo below 0.2 s slower.)
+Constant pool
+entries are always local, so a function that uses the pool no longer
+saves %a5 for nothing.
+
+Inline asm relies on %a5 holding the GOT pointer in exactly the
+functions that use global data, and on both halves of that: glibc's
+ld.so reads _DYNAMIC@GOT.w(%a5) from an inline function documented as
+"must be inlined in a function which uses global data" (without the
+GOT every dynamically linked program crashed in _dl_start), while its
+__sigsetjmp saves %a1-%a5 with an asm and expects the caller's %a5
+(loading the GOT there made longjmp return with libc's GOT pointer).
+So a function containing an asm statement still sets up %a5 if it
+would have needed the GOT before: if it addressed a symbol pc-relative
+or uses the constant pool.  The prologue follows the GOT load with a
+use, so that it is not deleted as dead when only an asm reads it.
+
+-mpcrel (which addresses every symbol this
+way), -msep-data and -mid-shared-library are unchanged.
+
+A GLQuake timedemo built as PIE on a 50 MHz 68060: 43.3 s before,
+42.55 s after, 42.1 s as a non-PIE executable; 4495 of its 7870 GOT
+references remain, all to symbols defined in another file.
+
+The linker must resolve pc-relative references into SHF_MERGE sections
+correctly, which gas did not do for the m68k until "gas: m68k: keep the
+symbol of pc-relative relocs to merge sections": string literals are
+now referenced this way.
+
+gcc/ChangeLog:
+
+	* config/m68k/m68k.md (UNSPEC_PCREL_LOCAL): New constant.
+	(pcrel_local, *pcrel_local_push): New patterns.
+	* config/m68k/m68k.cc (machine_function): New structure.
+	(m68k_init_machine_status, m68k_asm_expects_got_p): New functions.
+	(m68k_option_override): Set init_machine_status.
+	(m68k_pcrel_local_enabled_p): New function.
+	(m68k_save_reg): Do not save the PIC register for the constant
+	pool when it is addressed pc-relative.  Save it when
+	m68k_asm_expects_got_p.
+	(m68k_expand_prologue): Load the PIC register when
+	m68k_asm_expects_got_p, and emit a use of it after loading it.
+	(m68k_pcrel_local_p, m68k_output_pcrel_local): New functions.
+	(m68k_md_asm_adjust): New function.
+	(TARGET_MD_ASM_ADJUST): Define.
+	(legitimize_pic_address): Address locally-binding symbols
+	pc-relative, and record it in cfun->machine.
+	* config/m68k/m68k-protos.h (m68k_pcrel_local_p)
+	(m68k_output_pcrel_local): Declare.
+
+Upstream: not yet submitted
+---
+ gcc/config/m68k/m68k-protos.h |   2 +
+ gcc/config/m68k/m68k.cc       | 145 ++++++++++++++++++++++++++++++++--
+ gcc/config/m68k/m68k.md       |  26 ++++++
+ 3 files changed, 168 insertions(+), 5 deletions(-)
+
+diff --git a/gcc/config/m68k/m68k-protos.h b/gcc/config/m68k/m68k-protos.h
+index abb8e9b..e49c6cb 100644
+--- a/gcc/config/m68k/m68k-protos.h
++++ b/gcc/config/m68k/m68k-protos.h
+@@ -75,6 +75,8 @@ extern bool m68k_legitimate_constant_p (machine_mode, rtx);
+ extern bool m68k_matches_q_p (rtx);
+ extern bool m68k_matches_u_p (rtx);
+ extern rtx legitimize_pic_address (rtx, machine_mode, rtx);
++extern bool m68k_pcrel_local_p (rtx);
++extern const char *m68k_output_pcrel_local (rtx *);
+ extern rtx m68k_legitimize_tls_address (rtx);
+ extern bool m68k_tls_reference_p (rtx, bool);
+ extern int valid_dbcc_comparison_p_2 (rtx, machine_mode);
+diff --git a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
+index a458ad3..4122cb9 100644
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -71,6 +71,17 @@ along with GCC; see the file COPYING3.  If not see
+ /* This file should be included last.  */
+ #include "target-def.h"
+ 
++/* Per-function data.  */
++struct GTY(()) machine_function
++{
++  /* The function contains an asm statement.  */
++  bool has_asm;
++
++  /* legitimize_pic_address addressed a locally-binding symbol
++     pc-relative instead of through the GOT.  */
++  bool pcrel_local_used;
++};
++
+ enum reg_class regno_reg_class[] =
+ {
+   DATA_REGS, DATA_REGS, DATA_REGS, DATA_REGS,
+@@ -158,6 +169,11 @@ static int m68k_sched_first_cycle_multipass_dfa_lookahead (void);
+ 
+ static bool m68k_can_eliminate (const int, const int);
+ static void m68k_conditional_register_usage (void);
++static struct machine_function *m68k_init_machine_status (void);
++static rtx_insn *m68k_md_asm_adjust (vec<rtx> &, vec<rtx> &,
++				     vec<machine_mode> &, vec<const char *> &,
++				     vec<rtx> &, vec<rtx> &, HARD_REG_SET &,
++				     location_t);
+ static bool m68k_legitimate_address_p (machine_mode, rtx, bool,
+ 				       code_helper = ERROR_MARK);
+ static void m68k_option_override (void);
+@@ -339,6 +355,9 @@ static bool m68k_use_lra_p (void);
+ #undef TARGET_LEGITIMATE_CONSTANT_P
+ #define TARGET_LEGITIMATE_CONSTANT_P m68k_legitimate_constant_p
+ 
++#undef TARGET_MD_ASM_ADJUST
++#define TARGET_MD_ASM_ADJUST m68k_md_asm_adjust
++
+ #undef TARGET_ASM_OUTPUT_ADDR_CONST_EXTRA
+ #define TARGET_ASM_OUTPUT_ADDR_CONST_EXTRA m68k_output_addr_const_extra
+ 
+@@ -517,6 +536,8 @@ m68k_option_override (void)
+   const struct m68k_target_selection *entry;
+   unsigned long target_mask;
+ 
++  init_machine_status = m68k_init_machine_status;
++
+   if (OPTION_SET_P (m68k_arch_option))
+     m68k_arch_entry = &all_isas[m68k_arch_option];
+ 
+@@ -920,6 +941,57 @@ m68k_initial_elimination_offset (int from, int to)
+    knowing which registers should not be saved even if used.
+    Return true if we need to save REGNO.  */
+ 
++/* True if PIC code addresses locally-binding symbols pc-relative
++   rather than through the GOT: on the 68020 and later, which have the
++   32-bit (bd,PC) displacement.  -mpcrel already handles every symbol
++   this way, and -msep-data and -mid-shared-library place data at an
++   unrelated address.  */
++
++static bool
++m68k_pcrel_local_enabled_p (void)
++{
++  return (flag_pic && !TARGET_PCREL && TARGET_68020
++	  && !TARGET_SEP_DATA && !TARGET_ID_SHARED_LIBRARY);
++}
++
++/* Allocate the per-function data.  */
++
++static struct machine_function *
++m68k_init_machine_status (void)
++{
++  return ggc_cleared_alloc<machine_function> ();
++}
++
++/* When every symbol went through the GOT, %a5 held the GOT pointer in
++   exactly the functions that used global data or the constant pool, and
++   inline asm relies on both halves of that: glibc's elf_machine_dynamic
++   reads _DYNAMIC@GOT.w(%a5) and "must be inlined in a function which
++   uses global data", while its __sigsetjmp saves %a5 with an asm and
++   expects the caller's value.  So a function with an asm statement
++   still sets up %a5 if it would have needed the GOT before.  */
++
++static bool
++m68k_asm_expects_got_p (void)
++{
++  return (m68k_pcrel_local_enabled_p ()
++	  && cfun->machine->has_asm
++	  && (cfun->machine->pcrel_local_used || crtl->uses_const_pool));
++}
++
++/* Implement TARGET_MD_ASM_ADJUST: note that the function contains an
++   asm statement, for m68k_asm_expects_got_p.  */
++
++static rtx_insn *
++m68k_md_asm_adjust (vec<rtx> & /*outputs*/, vec<rtx> & /*inputs*/,
++		    vec<machine_mode> & /*input_modes*/,
++		    vec<const char *> & /*constraints*/, vec<rtx> & /*uses*/,
++		    vec<rtx> & /*clobbers*/, HARD_REG_SET & /*clobbered_regs*/,
++		    location_t /*loc*/)
++{
++  cfun->machine->has_asm = true;
++  return NULL;
++}
++
+ static bool
+ m68k_save_reg (unsigned int regno, bool interrupt_handler)
+ {
+@@ -927,14 +999,15 @@ m68k_save_reg (unsigned int regno, bool interrupt_handler)
+     {
+       if (crtl->saves_all_registers)
+ 	return true;
+-      if (crtl->uses_pic_offset_table)
++      if (crtl->uses_pic_offset_table || m68k_asm_expects_got_p ())
+ 	return true;
+       /* Reload may introduce constant pool references into a function
+ 	 that thitherto didn't need a PIC register.  Note that the test
+ 	 above will not catch that case because we will only set
+ 	 crtl->uses_pic_offset_table when emitting
+-	 the address reloads.  */
+-      if (crtl->uses_const_pool)
++	 the address reloads.  Constant pool entries bind locally, so
++	 that cannot happen when they are addressed pc-relative.  */
++      if (crtl->uses_const_pool && !m68k_pcrel_local_enabled_p ())
+ 	return true;
+     }
+ 
+@@ -1189,8 +1262,13 @@ m68k_expand_prologue (void)
+     }
+ 
+   if (!TARGET_SEP_DATA
+-      && crtl->uses_pic_offset_table)
+-    emit_insn (gen_load_got (pic_offset_table_rtx));
++      && (crtl->uses_pic_offset_table || m68k_asm_expects_got_p ()))
++    {
++      emit_insn (gen_load_got (pic_offset_table_rtx));
++      /* Inline asm may use the GOT pointer without saying so
++	 (m68k_asm_expects_got_p); do not let the load be deleted.  */
++      emit_use (pic_offset_table_rtx);
++    }
+ }
+ 
+ /* Return true if a simple (return) instruction is sufficient for this
+@@ -2673,12 +2751,69 @@ m68k_wrap_symbol_into_got_ref (rtx x, enum m68k_reloc reloc, rtx temp_reg)
+    That (in a nutshell) is how *all* symbol and label references are
+    handled.  */
+ 
++/* Return true if X, a SYMBOL_REF or LABEL_REF or a CONST of one plus
++   an offset, can be addressed pc-relative in PIC code instead of
++   through the GOT, because it binds locally and its distance from the
++   code is therefore fixed at link time.  */
++
++bool
++m68k_pcrel_local_p (rtx x)
++{
++  rtx base, offset;
++
++  if (!m68k_pcrel_local_enabled_p ())
++    return false;
++
++  split_const (x, &base, &offset);
++  if (GET_CODE (base) == LABEL_REF)
++    return true;
++  return (GET_CODE (base) == SYMBOL_REF
++	  && SYMBOL_REF_LOCAL_P (base)
++	  && !SYMBOL_REF_TLS_MODEL (base));
++}
++
++/* Output the pcrel_local and *pcrel_local_push patterns: OPERANDS[1]
++   is the symbol and OPERANDS[0] an address register or a push.  */
++
++const char *
++m68k_output_pcrel_local (rtx *operands)
++{
++  bool push = push_operand (operands[0], SImode);
++
++  fputs (push ? "\tpea (" : "\tlea (", asm_out_file);
++  output_addr_const (asm_out_file, operands[1]);
++  asm_fprintf (asm_out_file, ":l,%Rpc)");
++  if (!push)
++    {
++      gcc_assert (ADDRESS_REG_P (operands[0]));
++      fprintf (asm_out_file, ",%s", M68K_REGNAME (REGNO (operands[0])));
++    }
++  fputc ('\n', asm_out_file);
++  return "";
++}
++
+ rtx
+ legitimize_pic_address (rtx orig, machine_mode mode ATTRIBUTE_UNUSED,
+ 		        rtx reg)
+ {
+   rtx pic_ref = orig;
+ 
++  /* A symbol that binds locally does not need the GOT.  Only a
++     register can be loaded with its address (the move expanders pass
++     their destination as REG during reload), so use a new pseudo for
++     anything else.  */
++  if (m68k_pcrel_local_p (orig))
++    {
++      rtx_insn *insn;
++
++      cfun->machine->pcrel_local_used = true;
++      if (!reg || !REG_P (reg))
++	reg = gen_reg_rtx (Pmode);
++      insn = emit_insn (gen_pcrel_local (reg, orig));
++      set_unique_reg_note (insn, REG_EQUAL, orig);
++      return reg;
++    }
++
+   /* First handle a simple SYMBOL_REF or LABEL_REF */
+   if (GET_CODE (orig) == SYMBOL_REF || GET_CODE (orig) == LABEL_REF)
+     {
+diff --git a/gcc/config/m68k/m68k.md b/gcc/config/m68k/m68k.md
+index 8aa2e68..31679a1 100644
+--- a/gcc/config/m68k/m68k.md
++++ b/gcc/config/m68k/m68k.md
+@@ -118,6 +118,7 @@
+    (UNSPEC_TIE 5)
+    (UNSPEC_RELOC16 6)
+    (UNSPEC_RELOC32 7)
++   (UNSPEC_PCREL_LOCAL 8)
+   ])
+ 
+ ;; UNSPEC_VOLATILE usage:
+@@ -1078,6 +1079,31 @@
+   return "lea %a1,%0";
+ })
+ 
++;; The address of a symbol that binds locally, in PIC code on the 68020
++;; and later: pc-relative rather than loaded from the GOT.  Made by
++;; legitimize_pic_address.
++;; lea can only load an address register; reload copies the result if
++;; a data register is wanted.
++(define_insn "pcrel_local"
++  [(set (match_operand:SI 0 "register_operand" "=a")
++	(unspec:SI [(match_operand:SI 1 "" "")] UNSPEC_PCREL_LOCAL))]
++  "flag_pic"
++{
++  return m68k_output_pcrel_local (operands);
++}
++  [(set_attr "type" "lea")
++   (set_attr "flags_valid" "unchanged")])
++
++(define_insn "*pcrel_local_push"
++  [(set (match_operand:SI 0 "push_operand" "=m")
++	(unspec:SI [(match_operand:SI 1 "" "")] UNSPEC_PCREL_LOCAL))]
++  "flag_pic"
++{
++  return m68k_output_pcrel_local (operands);
++}
++  [(set_attr "type" "pea")
++   (set_attr "flags_valid" "unchanged")])
++
+ (define_expand "movhi"
+   [(set (match_operand:HI 0 "nonimmediate_operand" "")
+ 	(match_operand:HI 1 "general_operand" ""))]
+-- 
+2.53.0
+
