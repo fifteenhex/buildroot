@@ -1,0 +1,215 @@
+From 836983d286719f50edc8e2d49798f17ec44ca5fe Mon Sep 17 00:00:00 2001
+From: Daniel's intern <intern@thingy.jp>
+Date: Thu, 19 Nov 2026 09:54:35 +0900
+Subject: [PATCH] m68k: do not use instructions the 68060 lacks in libm
+
+The 68060 has no FPU transcendentals and no fScc in hardware (MC68060
+User Manual, table 6-11): each traps to the 060FPSP in the kernel.
+libm used them throughout via sysdeps/m68k/m680x0/fpu, so a C library
+built for the 060 trapped on every sin(), cos(), atan(), isnan(), ...
+
+Add an m680x0/m68060 variant, chosen when the compiler targets the 060
+(__mc68060__), that
+
+- takes sin, cos, sincos, tan and atan (float and double) from the generic
+  ieee754 code instead of the fsin/fcos/fsincos/ftan/fatan templates;
+- tests for NaN with a compare and branch instead of fsun;
+- leaves out the m68020 mpn multiply routines, which use the 64-bit
+  mul.l the 060 also lacks, so the generic C versions are used.
+
+fint and fintrz, which the 68040 lacks, are implemented on the 060, so
+floor, ceil, trunc, rint and nearbyint keep using them.
+
+Upstream: not yet submitted
+---
+ sysdeps/m68k/m680x0/fpu/mathimpl.h          | 16 ++++++++++++----
+ sysdeps/m68k/m680x0/m68060/fpu/e_rem_pio2.c |  1 +
+ sysdeps/m68k/m680x0/m68060/fpu/k_rem_pio2.c |  1 +
+ sysdeps/m68k/m680x0/m68060/fpu/k_tanf.c     |  1 +
+ sysdeps/m68k/m680x0/m68060/fpu/s_atan.c     |  1 +
+ sysdeps/m68k/m680x0/m68060/fpu/s_atanf.c    |  1 +
+ sysdeps/m68k/m680x0/m68060/fpu/s_cos.c      |  1 +
+ sysdeps/m68k/m680x0/m68060/fpu/s_cosf.c     |  1 +
+ sysdeps/m68k/m680x0/m68060/fpu/s_sin.c      |  1 +
+ sysdeps/m68k/m680x0/m68060/fpu/s_sincos.c   |  1 +
+ sysdeps/m68k/m680x0/m68060/fpu/s_sincosf.c  |  1 +
+ sysdeps/m68k/m680x0/m68060/fpu/s_sinf.c     |  1 +
+ sysdeps/m68k/m680x0/m68060/fpu/s_tan.c      |  1 +
+ sysdeps/m68k/m680x0/m68060/fpu/s_tanf.c     |  1 +
+ sysdeps/m68k/m680x0/m68060/fpu/sincostab.c  |  1 +
+ sysdeps/m68k/preconfigure                   |  2 ++
+ sysdeps/m68k/preconfigure.ac                |  2 ++
+ 17 files changed, 30 insertions(+), 4 deletions(-)
+ create mode 100644 sysdeps/m68k/m680x0/m68060/fpu/e_rem_pio2.c
+ create mode 100644 sysdeps/m68k/m680x0/m68060/fpu/k_rem_pio2.c
+ create mode 100644 sysdeps/m68k/m680x0/m68060/fpu/k_tanf.c
+ create mode 100644 sysdeps/m68k/m680x0/m68060/fpu/s_atan.c
+ create mode 100644 sysdeps/m68k/m680x0/m68060/fpu/s_atanf.c
+ create mode 100644 sysdeps/m68k/m680x0/m68060/fpu/s_cos.c
+ create mode 100644 sysdeps/m68k/m680x0/m68060/fpu/s_cosf.c
+ create mode 100644 sysdeps/m68k/m680x0/m68060/fpu/s_sin.c
+ create mode 100644 sysdeps/m68k/m680x0/m68060/fpu/s_sincos.c
+ create mode 100644 sysdeps/m68k/m680x0/m68060/fpu/s_sincosf.c
+ create mode 100644 sysdeps/m68k/m680x0/m68060/fpu/s_sinf.c
+ create mode 100644 sysdeps/m68k/m680x0/m68060/fpu/s_tan.c
+ create mode 100644 sysdeps/m68k/m680x0/m68060/fpu/s_tanf.c
+ create mode 100644 sysdeps/m68k/m680x0/m68060/fpu/sincostab.c
+
+diff --git a/sysdeps/m68k/m680x0/fpu/mathimpl.h b/sysdeps/m68k/m680x0/fpu/mathimpl.h
+index a766ba7..2c8c60d 100644
+--- a/sysdeps/m68k/m680x0/fpu/mathimpl.h
++++ b/sysdeps/m68k/m680x0/fpu/mathimpl.h
+@@ -157,14 +157,22 @@ __inline_functions(float, __CONCAT_f)
+ __inline_functions(long double, __CONCAT_l)
+ #undef __inline_functions
+ 
++#ifdef __mc68060__
++/* No fScc on the 68060: let gcc compare and branch.  */
++# define __m81_isnan_body return __builtin_isnan (__value);
++#else
++# define __m81_isnan_body						  \
++  char __result;							  \
++  __asm ("ftst%.x %1\n"							  \
++	 "fsun %0" : "=dm" (__result) : "f" (__value));			  \
++  return __result;
++#endif
++
+ # define __inline_functions(float_type, m)				  \
+ __m81_defun (int, m(__isnan), (float_type __value),			  \
+ 	     __attribute__ ((__const__)))			  	  \
+ {									  \
+-  char __result;							  \
+-  __asm ("ftst%.x %1\n"							  \
+-	 "fsun %0" : "=dm" (__result) : "f" (__value));			  \
+-  return __result;							  \
++  __m81_isnan_body							  \
+ }
+ 
+ __inline_functions(double, __CONCAT_d)
+diff --git a/sysdeps/m68k/m680x0/m68060/fpu/e_rem_pio2.c b/sysdeps/m68k/m680x0/m68060/fpu/e_rem_pio2.c
+new file mode 100644
+index 0000000..f33e91e
+--- /dev/null
++++ b/sysdeps/m68k/m680x0/m68060/fpu/e_rem_pio2.c
+@@ -0,0 +1 @@
++#include <sysdeps/ieee754/dbl-64/e_rem_pio2.c>
+diff --git a/sysdeps/m68k/m680x0/m68060/fpu/k_rem_pio2.c b/sysdeps/m68k/m680x0/m68060/fpu/k_rem_pio2.c
+new file mode 100644
+index 0000000..716662b
+--- /dev/null
++++ b/sysdeps/m68k/m680x0/m68060/fpu/k_rem_pio2.c
+@@ -0,0 +1 @@
++#include <sysdeps/ieee754/dbl-64/k_rem_pio2.c>
+diff --git a/sysdeps/m68k/m680x0/m68060/fpu/k_tanf.c b/sysdeps/m68k/m680x0/m68060/fpu/k_tanf.c
+new file mode 100644
+index 0000000..7963fcf
+--- /dev/null
++++ b/sysdeps/m68k/m680x0/m68060/fpu/k_tanf.c
+@@ -0,0 +1 @@
++#include <sysdeps/ieee754/flt-32/k_tanf.c>
+diff --git a/sysdeps/m68k/m680x0/m68060/fpu/s_atan.c b/sysdeps/m68k/m680x0/m68060/fpu/s_atan.c
+new file mode 100644
+index 0000000..77c426a
+--- /dev/null
++++ b/sysdeps/m68k/m680x0/m68060/fpu/s_atan.c
+@@ -0,0 +1 @@
++#include <sysdeps/ieee754/dbl-64/s_atan.c>
+diff --git a/sysdeps/m68k/m680x0/m68060/fpu/s_atanf.c b/sysdeps/m68k/m680x0/m68060/fpu/s_atanf.c
+new file mode 100644
+index 0000000..e0a2289
+--- /dev/null
++++ b/sysdeps/m68k/m680x0/m68060/fpu/s_atanf.c
+@@ -0,0 +1 @@
++#include <sysdeps/ieee754/flt-32/s_atanf.c>
+diff --git a/sysdeps/m68k/m680x0/m68060/fpu/s_cos.c b/sysdeps/m68k/m680x0/m68060/fpu/s_cos.c
+new file mode 100644
+index 0000000..d5ffa23
+--- /dev/null
++++ b/sysdeps/m68k/m680x0/m68060/fpu/s_cos.c
+@@ -0,0 +1 @@
++#include <sysdeps/ieee754/dbl-64/s_cos.c>
+diff --git a/sysdeps/m68k/m680x0/m68060/fpu/s_cosf.c b/sysdeps/m68k/m680x0/m68060/fpu/s_cosf.c
+new file mode 100644
+index 0000000..647d866
+--- /dev/null
++++ b/sysdeps/m68k/m680x0/m68060/fpu/s_cosf.c
+@@ -0,0 +1 @@
++#include <sysdeps/ieee754/flt-32/s_cosf.c>
+diff --git a/sysdeps/m68k/m680x0/m68060/fpu/s_sin.c b/sysdeps/m68k/m680x0/m68060/fpu/s_sin.c
+new file mode 100644
+index 0000000..9b277b7
+--- /dev/null
++++ b/sysdeps/m68k/m680x0/m68060/fpu/s_sin.c
+@@ -0,0 +1 @@
++#include <sysdeps/ieee754/dbl-64/s_sin.c>
+diff --git a/sysdeps/m68k/m680x0/m68060/fpu/s_sincos.c b/sysdeps/m68k/m680x0/m68060/fpu/s_sincos.c
+new file mode 100644
+index 0000000..f2a9385
+--- /dev/null
++++ b/sysdeps/m68k/m680x0/m68060/fpu/s_sincos.c
+@@ -0,0 +1 @@
++#include <sysdeps/ieee754/dbl-64/s_sincos.c>
+diff --git a/sysdeps/m68k/m680x0/m68060/fpu/s_sincosf.c b/sysdeps/m68k/m680x0/m68060/fpu/s_sincosf.c
+new file mode 100644
+index 0000000..f0a00f7
+--- /dev/null
++++ b/sysdeps/m68k/m680x0/m68060/fpu/s_sincosf.c
+@@ -0,0 +1 @@
++#include <sysdeps/ieee754/flt-32/s_sincosf.c>
+diff --git a/sysdeps/m68k/m680x0/m68060/fpu/s_sinf.c b/sysdeps/m68k/m680x0/m68060/fpu/s_sinf.c
+new file mode 100644
+index 0000000..367d629
+--- /dev/null
++++ b/sysdeps/m68k/m680x0/m68060/fpu/s_sinf.c
+@@ -0,0 +1 @@
++#include <sysdeps/ieee754/flt-32/s_sinf.c>
+diff --git a/sysdeps/m68k/m680x0/m68060/fpu/s_tan.c b/sysdeps/m68k/m680x0/m68060/fpu/s_tan.c
+new file mode 100644
+index 0000000..be0d213
+--- /dev/null
++++ b/sysdeps/m68k/m680x0/m68060/fpu/s_tan.c
+@@ -0,0 +1 @@
++#include <sysdeps/ieee754/dbl-64/s_tan.c>
+diff --git a/sysdeps/m68k/m680x0/m68060/fpu/s_tanf.c b/sysdeps/m68k/m680x0/m68060/fpu/s_tanf.c
+new file mode 100644
+index 0000000..ba739e8
+--- /dev/null
++++ b/sysdeps/m68k/m680x0/m68060/fpu/s_tanf.c
+@@ -0,0 +1 @@
++#include <sysdeps/ieee754/flt-32/s_tanf.c>
+diff --git a/sysdeps/m68k/m680x0/m68060/fpu/sincostab.c b/sysdeps/m68k/m680x0/m68060/fpu/sincostab.c
+new file mode 100644
+index 0000000..f0a8c12
+--- /dev/null
++++ b/sysdeps/m68k/m680x0/m68060/fpu/sincostab.c
+@@ -0,0 +1 @@
++#include <sysdeps/ieee754/dbl-64/sincostab.c>
+diff --git a/sysdeps/m68k/preconfigure b/sysdeps/m68k/preconfigure
+index b6d70f1..b0251d3 100644
+--- a/sysdeps/m68k/preconfigure
++++ b/sysdeps/m68k/preconfigure
+@@ -7,6 +7,8 @@ case "$machine" in
+ m680?0)		base_machine=m68k machine=m68k/m680x0/$machine ;;
+ m68k)		variant=`(echo "#ifdef __mcoldfire__"
+ 			  echo "coldfire"
++			  echo "#elif defined __mc68060__"
++			  echo "m680x0/m68060"
+ 			  echo "#else"
+ 			  echo "m680x0/m68020"
+ 			  echo "#endif") |
+diff --git a/sysdeps/m68k/preconfigure.ac b/sysdeps/m68k/preconfigure.ac
+index 1b0c137..8bbe705 100644
+--- a/sysdeps/m68k/preconfigure.ac
++++ b/sysdeps/m68k/preconfigure.ac
+@@ -7,6 +7,8 @@ case "$machine" in
+ m680?0)		base_machine=m68k machine=m68k/m680x0/$machine ;;
+ m68k)		variant=`(echo "#ifdef __mcoldfire__"
+ 			  echo "coldfire"
++			  echo "#elif defined __mc68060__"
++			  echo "m680x0/m68060"
+ 			  echo "#else"
+ 			  echo "m680x0/m68020"
+ 			  echo "#endif") |
+-- 
+2.53.0
+
