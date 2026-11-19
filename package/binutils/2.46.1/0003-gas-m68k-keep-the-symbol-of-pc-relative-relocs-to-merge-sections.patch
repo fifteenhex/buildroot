@@ -1,0 +1,45 @@
+From: Daniel's intern <intern@thingy.jp>
+Date: Thu, 19 Nov 2026 12:00:00 +0900
+Subject: [PATCH] gas: m68k: keep the symbol of pc-relative relocs to merge
+ sections
+
+A pc-relative offset on the 68k is relative to the first extension
+word, not to the offset itself, so tc_gen_reloc adds fx_pcrel_adjust
+(2 for a (bd,PC) operand) to the addend of every pc-relative reloc.
+That happens after adjust_reloc_syms, whose check for mergeable
+sections only looks at fx_offset, so a reference to a local symbol in
+a SEC_MERGE section is rewritten as section symbol + offset + 2.  The
+linker uses that addend to find the merged entry it refers to; for a
+string shorter than two bytes plus its NUL ("" or " ") it lands in the
+next string, which may end up anywhere after merging:
+
+  .LC5: .string " "
+	pea (.LC5:l,%pc)	->  R_68K_PC32 .rodata.str1.1+0x7
+
+and the program reads the wrong string.  gcc -mpcrel puts every string
+literal reference in this form (found in GLQuake, whose
+Cmd_StuffCmds_f then joined the command line with a different string).
+
+Keep the symbol for pc-relative fixups against mergeable sections.
+
+Upstream: not yet submitted
+---
+--- a/gas/config/tc-m68k.c	2026-11-19 11:38:41.399976530 +0900
++++ b/gas/config/tc-m68k.c	2026-11-19 11:38:41.411402610 +0900
+@@ -1180,6 +1180,16 @@
+       return 0;
+ 
+     default:
++      /* A pc-relative offset is relative to the first extension word,
++	 so tc_gen_reloc adds fx_pcrel_adjust to the addend.  Against
++	 the section symbol of a mergeable section the linker takes the
++	 addend to say which entry is referenced, and for a string
++	 shorter than that bias it names the next one.  Keep the
++	 symbol.  */
++      if (fixP->fx_pcrel
++	  && fixP->fx_addsy != NULL
++	  && (S_GET_SEGMENT (fixP->fx_addsy)->flags & SEC_MERGE) != 0)
++	return 0;
+       return 1;
+     }
+ }
