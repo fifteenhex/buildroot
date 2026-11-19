@@ -1,0 +1,109 @@
+From 2ea75cd75c2c61d683403210b90f4a50b56d0ce2 Mon Sep 17 00:00:00 2001
+From: Daniel's intern <intern@thingy.jp>
+Date: Thu, 19 Nov 2026 09:26:01 +0900
+Subject: [PATCH 5/5] m68k: Do not use fintrz, fsin or fcos when tuning for the
+ 68060
+
+Like the 68040, the 68060 has no fint/fintrz and none of the FPU
+transcendentals in hardware: each one traps to the FPSP emulation in
+the kernel.  The 68040 already converts float to integer with an FPCR
+round-to-zero switch and fmove, and avoids fintrz; extend that, and the
+fsin/fcos patterns used with -funsafe-math-optimizations, to the 68060.
+
+With -mcpu=68060 every (int) cast compiled to fintrz; GLQuake on a
+68060 trapped about 1,400 times per frame because of it.
+
+Upstream: not yet submitted
+---
+ gcc/config/m68k/m68k.md | 21 +++++++++++----------
+ 1 file changed, 11 insertions(+), 10 deletions(-)
+
+diff --git a/gcc/config/m68k/m68k.md b/gcc/config/m68k/m68k.md
+index e77ac13..64df9e2 100644
+--- a/gcc/config/m68k/m68k.md
++++ b/gcc/config/m68k/m68k.md
+@@ -99,8 +99,9 @@
+ ;;- be emulated in software by the OS.  It is faster to avoid these
+ ;;- instructions and issue a library call rather than trapping into
+ ;;- the kernel.  The affected instructions are: divs.l <ea>,Dr:Dq;
+-;;- divu.l <ea>,Dr:Dq; muls.l <ea>,Dr:Dq; mulu.l <ea>,Dr:Dq; and
+-;;- fscale.  The TUNE_68060 flag turns the use of the opcodes off.
++;;- divu.l <ea>,Dr:Dq; muls.l <ea>,Dr:Dq; mulu.l <ea>,Dr:Dq; fint;
++;;- fintrz; fscale; and the transcendentals (fsin, fcos, ...).
++;;- The TUNE_68060 flag turns the use of the opcodes off.
+ 
+ ;;- Some of these insn's are composites of several m68000 op codes.
+ ;;- The assembler (or final @@??) insures that the appropriate one is
+@@ -2161,7 +2162,7 @@
+ 
+ 
+ ;; New routines to convert floating-point values to integers
+-;; to be used on the '040.  These should be faster than trapping
++;; to be used on the '040 and '060.  These should be faster than trapping
+ ;; into the kernel to emulate fintrz.  They should also be faster
+ ;; than calling the subroutines fixsfsi or fixdfsi.
+ 
+@@ -2170,7 +2171,7 @@
+ 	(fix:SI (fix:DF (match_operand:DF 1 "register_operand" "f"))))
+    (clobber (match_scratch:SI 2 "=d"))
+    (clobber (match_scratch:SI 3 "=d"))]
+-  "TARGET_68881 && TUNE_68040"
++  "TARGET_68881 && TUNE_68040_60"
+ {
+   return "fmovem%.l %!,%2\;moveq #16,%3\;or%.l %2,%3\;and%.w #-33,%3\;fmovem%.l %3,%!\;fmove%.l %1,%0\;fmovem%.l %2,%!";
+ })
+@@ -2180,7 +2181,7 @@
+ 	(fix:HI (fix:DF (match_operand:DF 1 "register_operand" "f"))))
+    (clobber (match_scratch:SI 2 "=d"))
+    (clobber (match_scratch:SI 3 "=d"))]
+-  "TARGET_68881 && TUNE_68040"
++  "TARGET_68881 && TUNE_68040_60"
+ {
+   return "fmovem%.l %!,%2\;moveq #16,%3\;or%.l %2,%3\;and%.w #-33,%3\;fmovem%.l %3,%!\;fmove%.w %1,%0\;fmovem%.l %2,%!";
+ })
+@@ -2190,7 +2191,7 @@
+ 	(fix:QI (fix:DF (match_operand:DF 1 "register_operand" "f"))))
+    (clobber (match_scratch:SI 2 "=d"))
+    (clobber (match_scratch:SI 3 "=d"))]
+-  "TARGET_68881 && TUNE_68040"
++  "TARGET_68881 && TUNE_68040_60"
+ {
+   return "fmovem%.l %!,%2\;moveq #16,%3\;or%.l %2,%3\;and%.w #-33,%3\;fmovem%.l %3,%!\;fmove%.b %1,%0\;fmovem%.l %2,%!";
+ })
+@@ -2201,13 +2202,13 @@
+ (define_expand "ftrunc<mode>2"
+   [(set (match_operand:FP 0 "nonimmediate_operand" "")
+ 	(fix:FP (match_operand:FP 1 "general_operand" "")))]
+-  "TARGET_HARD_FLOAT && !TUNE_68040"
++  "TARGET_HARD_FLOAT && !TUNE_68040_60"
+   "")
+ 
+ (define_insn "ftrunc<mode>2_68881"
+   [(set (match_operand:FP 0 "nonimmediate_operand" "=f")
+ 	(fix:FP (match_operand:FP 1 "general_operand" "f<FP:dreg>m")))]
+-  "TARGET_68881 && !TUNE_68040"
++  "TARGET_68881 && !TUNE_68040_60"
+ {
+   if (FP_REG_P (operands[1]))
+     return "fintrz%.x %f1,%0";
+@@ -6602,7 +6603,7 @@
+   [(set (match_operand:FP 0 "nonimmediate_operand" "=f")
+ 	(unspec:FP
+ 	  [(match_operand:FP 1 "general_operand" "f<FP:dreg>m")] UNSPEC_SIN))]
+-  "TARGET_68881 && flag_unsafe_math_optimizations"
++  "TARGET_68881 && !TUNE_68040_60 && flag_unsafe_math_optimizations"
+ {
+   if (FP_REG_P (operands[1]))
+     return "fsin%.x %1,%0";
+@@ -6614,7 +6615,7 @@
+   [(set (match_operand:FP 0 "nonimmediate_operand" "=f")
+ 	(unspec:FP
+ 	  [(match_operand:FP 1 "general_operand" "f<FP:dreg>m")] UNSPEC_COS))]
+-  "TARGET_68881 && flag_unsafe_math_optimizations"
++  "TARGET_68881 && !TUNE_68040_60 && flag_unsafe_math_optimizations"
+ {
+   if (FP_REG_P (operands[1]))
+     return "fcos%.x %1,%0";
+-- 
+2.53.0
+

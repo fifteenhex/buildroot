@@ -1,0 +1,77 @@
+From 046c7a43505e3f3fb2bc9eaf4abd0efa1e15b64c Mon Sep 17 00:00:00 2001
+From: Daniel's intern <intern@thingy.jp>
+Date: Thu, 19 Nov 2026 09:26:01 +0900
+Subject: [PATCH 4/5] m68k: Forbid size-changing mode changes in the FP
+ registers
+
+The FP registers hold every value in the FPU internal format (extended
+precision on the 68881/2 and 680[46]0, double on ColdFire), so a
+narrower value in one is the same number, not the low-order bits of a
+wider one.  Without TARGET_CAN_CHANGE_MODE_CLASS the default allows any
+mode change, and late-combine substituted an XFmode caller-save restore
+of an FP register into an SFmode use of the same register as an SFmode
+load from the stack slot + 8: the low mantissa bytes, read as a float.
+
+Seen as NaN results in a function that keeps a float in an FP register
+across calls to sin()/cos() at -O2 (gcc 16.2, any -mcpu).
+
+Upstream: not yet submitted
+---
+ gcc/config/m68k/m68k.cc | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
+index 18fc2ca..b1dabc9 100644
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -194,6 +194,8 @@ m68k_excess_precision (enum excess_precision_type);
+ static unsigned int m68k_hard_regno_nregs (unsigned int, machine_mode);
+ static bool m68k_hard_regno_mode_ok (unsigned int, machine_mode);
+ static bool m68k_modes_tieable_p (machine_mode, machine_mode);
++static bool m68k_can_change_mode_class (machine_mode, machine_mode,
++				       reg_class_t);
+ static machine_mode m68k_promote_function_mode (const_tree, machine_mode,
+ 						int *, const_tree, int);
+ static void m68k_asm_final_postscan_insn (FILE *, rtx_insn *insn, rtx [], int);
+@@ -355,6 +357,9 @@ static bool m68k_use_lra_p (void);
+ #undef TARGET_MODES_TIEABLE_P
+ #define TARGET_MODES_TIEABLE_P m68k_modes_tieable_p
+ 
++#undef TARGET_CAN_CHANGE_MODE_CLASS
++#define TARGET_CAN_CHANGE_MODE_CLASS m68k_can_change_mode_class
++
+ #undef TARGET_PROMOTE_FUNCTION_MODE
+ #define TARGET_PROMOTE_FUNCTION_MODE m68k_promote_function_mode
+ 
+@@ -5802,6 +5807,28 @@ m68k_modes_tieable_p (machine_mode mode1, machine_mode mode2)
+ 		  || GET_MODE_CLASS (mode2) == MODE_COMPLEX_FLOAT)));
+ }
+ 
++/* Implement TARGET_CAN_CHANGE_MODE_CLASS.
++
++   The floating-point registers hold every value in the FPU's internal
++   format (extended precision on the 68881/2 and 680[46]0, double on
++   ColdFire), so an SFmode value in one is the same number as the XFmode
++   or DFmode value, not the low-order bits of it.  A mode change of a
++   different size is therefore not a subreg: reinterpreting a spilled
++   XFmode FP register as a narrower lowpart of its stack slot reads the
++   wrong bytes (late-combine did exactly that, substituting an XFmode
++   caller-save restore into an SFmode use as an SFmode load from the
++   slot + 8).  */
++
++static bool
++m68k_can_change_mode_class (machine_mode from, machine_mode to,
++			    reg_class_t rclass)
++{
++  if (maybe_ne (GET_MODE_SIZE (from), GET_MODE_SIZE (to))
++      && reg_classes_intersect_p (rclass, FP_REGS))
++    return false;
++  return true;
++}
++
+ /* Implement SECONDARY_RELOAD_CLASS.  */
+ 
+ enum reg_class
+-- 
+2.53.0
+
