@@ -1,0 +1,59 @@
+From ee3174eed90ee616c85637a938801caeb66b39bf Mon Sep 17 00:00:00 2001
+From: Daniel's intern <intern@thingy.jp>
+Date: Thu, 19 Nov 2026 09:26:01 +0900
+Subject: [PATCH 5/5] m68k: Do not use fsin or fcos when tuning for the 68040
+ or 68060
+
+Neither the 68040 nor the 68060 has the FPU transcendentals in hardware:
+each one traps to the FPSP emulation in the kernel, which is far slower
+than a library call.  Keep the fsin/fcos patterns used with
+-funsafe-math-optimizations for the 68881/68882.
+
+Also correct the 68060 notes: it lacks fscale, fScc and the
+transcendentals, but unlike the 68040 it does implement fint and fintrz
+(MC68060 User Manual, table 6-11), so its float to int conversion keeps
+using fintrz.
+
+Upstream: not yet submitted
+---
+ gcc/config/m68k/m68k.md | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/gcc/config/m68k/m68k.md b/gcc/config/m68k/m68k.md
+index e77ac13..baff2a4 100644
+--- a/gcc/config/m68k/m68k.md
++++ b/gcc/config/m68k/m68k.md
+@@ -99,8 +99,10 @@
+ ;;- be emulated in software by the OS.  It is faster to avoid these
+ ;;- instructions and issue a library call rather than trapping into
+ ;;- the kernel.  The affected instructions are: divs.l <ea>,Dr:Dq;
+-;;- divu.l <ea>,Dr:Dq; muls.l <ea>,Dr:Dq; mulu.l <ea>,Dr:Dq; and
+-;;- fscale.  The TUNE_68060 flag turns the use of the opcodes off.
++;;- divu.l <ea>,Dr:Dq; muls.l <ea>,Dr:Dq; mulu.l <ea>,Dr:Dq; fscale;
++;;- fScc and the transcendentals (fsin, fcos, ...).  Unlike the '040
++;;- it does implement fint and fintrz.  The TUNE_68060 flag turns the
++;;- use of the opcodes off.
+ 
+ ;;- Some of these insn's are composites of several m68000 op codes.
+ ;;- The assembler (or final @@??) insures that the appropriate one is
+@@ -6602,7 +6604,7 @@
+   [(set (match_operand:FP 0 "nonimmediate_operand" "=f")
+ 	(unspec:FP
+ 	  [(match_operand:FP 1 "general_operand" "f<FP:dreg>m")] UNSPEC_SIN))]
+-  "TARGET_68881 && flag_unsafe_math_optimizations"
++  "TARGET_68881 && !TUNE_68040_60 && flag_unsafe_math_optimizations"
+ {
+   if (FP_REG_P (operands[1]))
+     return "fsin%.x %1,%0";
+@@ -6614,7 +6616,7 @@
+   [(set (match_operand:FP 0 "nonimmediate_operand" "=f")
+ 	(unspec:FP
+ 	  [(match_operand:FP 1 "general_operand" "f<FP:dreg>m")] UNSPEC_COS))]
+-  "TARGET_68881 && flag_unsafe_math_optimizations"
++  "TARGET_68881 && !TUNE_68040_60 && flag_unsafe_math_optimizations"
+ {
+   if (FP_REG_P (operands[1]))
+     return "fcos%.x %1,%0";
+-- 
+2.53.0
+
