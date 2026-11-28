@@ -1,0 +1,105 @@
+From a23ca0950b50b0291d346c883a9f543e2dcf3b76 Mon Sep 17 00:00:00 2001
+From: Daniel's intern <intern@thingy.jp>
+Date: Sat, 28 Nov 2026 17:05:25 +0900
+Subject: [PATCH] m68k: Use strict alignment on m68k-linux for the 68000, 68010
+ and CPU32
+
+m68k/linux.h set STRICT_ALIGNMENT and M68K_HONOR_TARGET_STRICT_ALIGNMENT
+to 0, so code generated with -m68000 or -m68010 for a Linux target freely
+used word and long accesses at addresses that can be odd (struct copies,
+packed members, inlined memcpy/memset, block moves).  A real 68000 takes
+an address error on those.  -mstrict-align was ignored as well.
+
+The idea and the original fix are Daniel Palmer's (LinuxMD buildroot,
+package/gcc/15.2.0/0004-m68k-fixunalignedaccesson68000.patch), which set
+both macros to 1 unconditionally.  This makes it conditional so that code
+for the 68020 and later, which handles unaligned accesses in hardware,
+is unchanged:
+
+- a new M68K_STRICT_ALIGNMENT_ONLY_IF_NEEDED (0 in m68k.h, 1 in
+  linux.h) makes m68k_option_override turn -mstrict-align on by default
+  only for processors without the 68020 ISA, plus CPU32, which has the
+  68020 ISA flag but traps on unaligned accesses;
+- linux.h defines STRICT_ALIGNMENT as TARGET_STRICT_ALIGNMENT, so the
+  option is honoured (-mstrict-align now works on the 68020+ too, and
+  -mno-strict-align still turns it off for the 68000);
+- M68K_HONOR_TARGET_STRICT_ALIGNMENT stays 0: it only selects
+  m68k_return_in_memory, which would return under-aligned aggregates in
+  memory on the 68020+ as well and change the m68k-linux ABI.  Under
+  strict alignment those aggregates are BLKmode and are returned in
+  memory anyway.
+
+Original-patch-by: Daniel Palmer <daniel@thingy.jp>
+Upstream: not yet submitted
+---
+ gcc/config/m68k/linux.h | 16 +++++++++++++---
+ gcc/config/m68k/m68k.cc |  9 +++++++--
+ gcc/config/m68k/m68k.h  |  4 ++++
+ 3 files changed, 24 insertions(+), 5 deletions(-)
+
+diff --git a/gcc/config/m68k/linux.h b/gcc/config/m68k/linux.h
+index 1e96f8b..8d72c8f 100644
+--- a/gcc/config/m68k/linux.h
++++ b/gcc/config/m68k/linux.h
+@@ -25,10 +25,20 @@ along with GCC; see the file COPYING3.  If not see
+ #undef PREFERRED_STACK_BOUNDARY
+ #define PREFERRED_STACK_BOUNDARY 32
+ 
+-/* for 68k machines this only needs to be TRUE for the 68000 */
+-
++/* Only the 68000, 68010 and CPU32 need strict alignment: the 68020 and
++   later handle unaligned accesses in hardware.  -mstrict-align is
++   therefore on by default only for those, and honoured everywhere.
++
++   M68K_HONOR_TARGET_STRICT_ALIGNMENT stays 0 because it only selects
++   m68k_return_in_memory, which would return under-aligned aggregates in
++   memory on the 68020 and later too and so change the established
++   m68k-linux ABI.  With strict alignment in effect such aggregates are
++   BLKmode already, so they go in memory anyway.  */
++
++#undef M68K_STRICT_ALIGNMENT_ONLY_IF_NEEDED
++#define M68K_STRICT_ALIGNMENT_ONLY_IF_NEEDED 1
+ #undef STRICT_ALIGNMENT
+-#define STRICT_ALIGNMENT 0
++#define STRICT_ALIGNMENT (TARGET_STRICT_ALIGNMENT)
+ #undef M68K_HONOR_TARGET_STRICT_ALIGNMENT
+ #define M68K_HONOR_TARGET_STRICT_ALIGNMENT 0
+ 
+diff --git a/gcc/config/m68k/m68k.cc b/gcc/config/m68k/m68k.cc
+index 4122cb9..ecc7c1f 100644
+--- a/gcc/config/m68k/m68k.cc
++++ b/gcc/config/m68k/m68k.cc
+@@ -583,8 +583,13 @@ m68k_option_override (void)
+      certain flags.  */
+   target_mask = 0;
+ 
+-  /* ColdFire is lenient about alignment.  */
+-  if (!TARGET_COLDFIRE)
++  /* ColdFire is lenient about alignment.  So are the 68020 and later,
++     but only targets that define M68K_STRICT_ALIGNMENT_ONLY_IF_NEEDED
++     rely on that by default.  CPU32 has the 68020 ISA flag but traps
++     on unaligned accesses like the 68000 and 68010.  */
++  if (!TARGET_COLDFIRE
++      && !(M68K_STRICT_ALIGNMENT_ONLY_IF_NEEDED
++	   && TARGET_68020 && entry->isa != isa_cpu32))
+     target_mask |= MASK_STRICT_ALIGNMENT;
+ 
+   if ((m68k_cpu_flags & FL_BITFIELD) != 0)
+diff --git a/gcc/config/m68k/m68k.h b/gcc/config/m68k/m68k.h
+index 350d147..9bd6ff8 100644
+--- a/gcc/config/m68k/m68k.h
++++ b/gcc/config/m68k/m68k.h
+@@ -304,6 +304,10 @@ along with GCC; see the file COPYING3.  If not see
+ #define STRICT_ALIGNMENT (TARGET_STRICT_ALIGNMENT)
+ #define M68K_HONOR_TARGET_STRICT_ALIGNMENT 1
+ 
++/* Define this to 1 if -mstrict-align should only default to on for
++   processors that cannot access unaligned data (68000, 68010, CPU32).  */
++#define M68K_STRICT_ALIGNMENT_ONLY_IF_NEEDED 0
++
+ #define DWARF_CIE_DATA_ALIGNMENT -2
+ 
+ #define INT_TYPE_SIZE (TARGET_SHORT ? 16 : 32)
+-- 
+2.53.0
+
