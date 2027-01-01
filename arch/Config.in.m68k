@@ -28,6 +28,15 @@ config BR2_m68k_68000
 	select BR2_m68k_m68k
 	select BR2_SOFT_FLOAT
 
+config BR2_m68k_68020
+	bool "68020"
+	select BR2_m68k_m68k
+	select BR2_USE_MMU
+	help
+	  Motorola 68020 with a 68881/68882 FPU. The 68020 has no
+	  on-chip MMU, so this is for machines that pair it with an
+	  external one, such as the Sun-3 (Sun MMU) or a 68851 PMMU.
+
 config BR2_m68k_68030
 	bool "68030"
 	select BR2_m68k_m68k
@@ -47,6 +56,7 @@ endchoice
 
 config BR2_GCC_TARGET_CPU
 	default "68000"		if BR2_m68k_68000
+	default "68020"		if BR2_m68k_68020
 	default "68030"		if BR2_m68k_68030
 	default "68040"		if BR2_m68k_68040
 	default "5208"		if BR2_m68k_cf5208
